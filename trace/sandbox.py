@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -29,16 +30,20 @@ from . import config
 # Stdlib modules a generated analysis job may import. Everything else is
 # rejected before execution (both backends; Token Factory enforces its own
 # isolation on top).
-ALLOWED_IMPORTS = {
+ALLOWED_IMPORTS = frozenset({
     "math", "statistics", "datetime", "json", "collections", "itertools",
     "functools", "re", "decimal", "fractions", "csv", "random", "string",
     "typing", "dataclasses", "enum", "heapq", "bisect", "textwrap", "time",
-}
+})
 
-FORBIDDEN_NAMES = {"open", "exec", "eval", "__import__", "compile", "input",
-                   "exit", "quit", "help", "globals", "locals", "vars",
-                   "dir", "getattr", "setattr", "delattr", "hasattr",
-                   "memoryview", "breakpoint"}
+FORBIDDEN_NAMES = frozenset({
+    "open", "exec", "eval", "__import__", "compile", "input",
+    "exit", "quit", "help", "globals", "locals", "vars",
+    "dir", "getattr", "setattr", "delattr", "hasattr",
+    "memoryview", "breakpoint",
+})
+
+FORBIDDEN_ATTRS = frozenset({"__class__", "__subclasses__", "__dict__", "__bases__"})
 
 
 def check_safety(code: str) -> None:
@@ -52,7 +57,7 @@ def check_safety(code: str) -> None:
                 raise ValueError(f"import not allowed in sandbox: {bad}")
         elif isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
             raise ValueError(f"name not allowed in sandbox: {node.id}")
-        elif isinstance(node, ast.Attribute) and node.attr in ("__class__", "__subclasses__", "__dict__", "__bases__"):
+        elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
             raise ValueError(f"dunder access not allowed in sandbox: {node.attr}")
 
 
@@ -77,6 +82,15 @@ class SandboxResult:
 @dataclass
 class Sandbox:
     settings: config.Settings = field(default_factory=config.Settings)
+    _session: requests.Session | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def _get_session(self) -> requests.Session:
+        if self._session is None:
+            with self._lock:
+                if self._session is None:
+                    self._session = requests.Session()
+        return self._session
 
     @property
     def backend(self) -> str:
@@ -86,11 +100,12 @@ class Sandbox:
         check_safety(job.code)
         if self.backend == "tokenfactory":
             return self._execute_tokenfactory(job)
-        return self._execute_local(job)
+        return self._execute_local(job, _checked=True)
 
     # -- local mock backend -------------------------------------------------
-    def _execute_local(self, job: SandboxJob) -> SandboxResult:
-        check_safety(job.code)
+    def _execute_local(self, job: SandboxJob, *, _checked: bool = False) -> SandboxResult:
+        if not _checked:
+            check_safety(job.code)
         src = textwrap.dedent(job.code)
         t0 = time.time()
         try:
@@ -121,7 +136,7 @@ class Sandbox:
                 "or use TRACE_SANDBOX_BACKEND=local."
             )
         t0 = time.time()
-        r = requests.post(
+        r = self._get_session().post(
             self.settings.sandbox_api_url.rstrip("/") + "/execute",
             headers={"Authorization": f"Bearer {self.settings.nebius_api_key}",
                      "Content-Type": "application/json"},

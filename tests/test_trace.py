@@ -126,3 +126,88 @@ def test_unapproved_brief_is_marked_draft():
     brief, _ = orch.run("eval query 2", auto_approve=False)
     assert not brief.approved
     assert "DRAFT ONLY" in brief.markdown()
+
+
+# --- Concurrency & connection reuse --------------------------------------------
+def test_pipeline_parallelizes_search_analyze_and_extract(monkeypatch):
+    import time
+    from trace.tavily_client import Source
+
+    orch = Orchestrator(fresh_settings())
+    orig_chat = orch.llm.chat
+    plan = {
+        "questions": ["q1", "q2", "q3"],
+        "analysis_tasks": [
+            {"id": "t1", "title": "task 1", "code": "print('r1')"},
+            {"id": "t2", "title": "task 2", "code": "print('r2')"},
+            {"id": "t3", "title": "task 3", "code": "print('r3')"},
+        ],
+    }
+
+    def slow_chat(stage, system, user, **kw):
+        if stage == "draft":
+            time.sleep(0.08)
+        call = orig_chat(stage, system, user, **kw)
+        if stage == "plan":
+            call.response = json.dumps(plan)
+        return call
+
+    def slow_search(q, **kw):
+        time.sleep(0.06)
+        return [Source(title=q, url=f"https://example.com/{q}", snippet=q)]
+
+    def slow_extract(urls):
+        time.sleep(0.08)
+        return {u: f"text for {u}" for u in urls}
+
+    orig_exec = orch.sandbox.execute
+
+    def slow_exec(job):
+        time.sleep(0.06)
+        return orig_exec(job)
+
+    monkeypatch.setattr(orch.llm, "chat", slow_chat)
+    monkeypatch.setattr(orch.tavily, "search", slow_search)
+    monkeypatch.setattr(orch.tavily, "extract", slow_extract)
+    monkeypatch.setattr(orch.sandbox, "execute", slow_exec)
+
+    t0 = time.perf_counter()
+    brief, a = orch.run("concurrency test", auto_approve=True)
+    elapsed = time.perf_counter() - t0
+
+    # Serial sum would be >= 3*0.06 + 3*0.06 + 0.08 + 0.08 = 0.52s;
+    # parallelized critical path is ~0.06 + 0.08 = ~0.14s (+ local subprocess startup).
+    assert elapsed < 0.35, f"expected parallel execution, took {elapsed:.3f}s"
+    assert [s.url for s in brief.sources] == [
+        "https://example.com/q1",
+        "https://example.com/q2",
+        "https://example.com/q3",
+    ]
+    assert list(brief.sandbox_results.keys()) == ["t1", "t2", "t3"]
+    assert [e["stage"] for e in a.events] == [
+        "start", "plan", "search", "analyze", "analyze", "analyze", "draft", "verify", "approve", "assemble",
+    ]
+
+
+def test_tavily_reuses_session_and_skips_empty_extract():
+    t = TavilyClient(fresh_settings(mock=False, tavily_api_key="test-key"))
+    assert t._get_session() is t._get_session()
+    assert t.extract([]) == {}
+
+
+def test_sandbox_checks_safety_once_per_local_execution(monkeypatch):
+    from trace import sandbox as sandbox_mod
+
+    calls = 0
+    orig_check = sandbox_mod.check_safety
+
+    def counting_check(code: str) -> None:
+        nonlocal calls
+        calls += 1
+        orig_check(code)
+
+    monkeypatch.setattr(sandbox_mod, "check_safety", counting_check)
+    sb = Sandbox(fresh_settings())
+    res = sb.execute(SandboxJob(id="t1", code="print(1+1)"))
+    assert res.exit_code == 0 and "2" in res.stdout
+    assert calls == 1

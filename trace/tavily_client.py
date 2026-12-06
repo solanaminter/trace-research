@@ -5,7 +5,7 @@ Mock path (TRACE_MOCK=1): deterministic sources from mock_data.
 """
 from __future__ import annotations
 
-import time
+import threading
 from dataclasses import dataclass, field
 
 import requests
@@ -24,6 +24,15 @@ class Source:
 @dataclass
 class TavilyClient:
     settings: config.Settings = field(default_factory=config.Settings)
+    _session: requests.Session | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def _get_session(self) -> requests.Session:
+        if self._session is None:
+            with self._lock:
+                if self._session is None:
+                    self._session = requests.Session()
+        return self._session
 
     def _headers(self) -> dict:
         if not self.settings.tavily_api_key:
@@ -38,8 +47,7 @@ class TavilyClient:
     def search(self, query: str, *, max_results: int = 5, search_depth: str = "advanced") -> list[Source]:
         if self.settings.mock:
             return [Source(**s, score=0.9 - i * 0.05) for i, s in enumerate(mock_data.MOCK_SOURCES)]
-        t0 = time.time()
-        r = requests.post(
+        r = self._get_session().post(
             f"{self.settings.tavily_base_url}/search",
             headers=self._headers(),
             json={
@@ -65,7 +73,9 @@ class TavilyClient:
         """Pull full text for the top sources (used by the verifier stage)."""
         if self.settings.mock:
             return {s["url"]: s["snippet"] * 4 for s in mock_data.MOCK_SOURCES}
-        r = requests.post(
+        if not urls:
+            return {}
+        r = self._get_session().post(
             f"{self.settings.tavily_base_url}/extract",
             headers=self._headers(),
             json={"urls": urls, "extract_depth": "advanced"},
