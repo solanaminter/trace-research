@@ -5,6 +5,7 @@ scoped tool permissions and writes to the audit trail.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from dataclasses import dataclass, field
 
@@ -76,45 +77,75 @@ class Orchestrator:
         questions: list[str] = plan["questions"]
         tasks: list[dict] = plan.get("analysis_tasks", [])
 
-        # 2. SEARCH (Tavily)
+        # 2. SEARCH (Tavily) + 3. ANALYZE (Token Factory Sandbox / local)
+        # Search queries and sandbox jobs depend only on the plan, so execute them
+        # concurrently while preserving deterministic source deduplication and audit order.
         policy.check("search", "tavily:search")
+        policy.check("analyze", "sandbox:execute")
+        search_questions = questions[:3]
+        analysis_tasks = tasks[:3]
+        max_workers = max(1, len(search_questions) + len(analysis_tasks))
+
         sources: list[Source] = []
         seen: set[str] = set()
-        for q in questions[:3]:
-            for s in self.tavily.search(q, max_results=3):
-                if s.url not in seen:
-                    seen.add(s.url)
-                    sources.append(s)
-        a.tool_call("search", "tavily:search", f"{len(questions)} questions",
-                    f"{len(sources)} unique sources", backend="tavily")
-
-        # 3. ANALYZE (Token Factory Sandbox / local)
-        policy.check("analyze", "sandbox:execute")
         sandbox_results: dict[str, str] = {}
-        for t in tasks[:3]:
-            res = self.sandbox.execute(SandboxJob(id=t["id"], code=t["code"],
-                                                  description=t.get("description", "")))
-            sandbox_results[t["id"]] = res.stdout or res.stderr
-            a.tool_call("analyze", "sandbox:execute", f"job {t['id']}: {t['title']}",
-                        f"exit={res.exit_code} {res.duration_ms}ms",
-                        backend=res.backend, latency_ms=res.duration_ms, mock=self.settings.mock)
+        extract_future = None
 
-        # 4. DRAFT (Nemotron 3 Nano, reasoning low — high volume, cheap)
-        policy.check("draft", "llm:drafter")
-        draft_ctx = (f"Query: {query}\nSources:\n"
-                     + "\n".join(f"[{i+1}] {s.title} ({s.url}): {s.snippet}" for i, s in enumerate(sources))
-                     + "\nSandbox results:\n"
-                     + "\n".join(f"[{jid}]\n{out}" for jid, out in sandbox_results.items()))
-        call = self.llm.chat("draft", SYSTEM_DRAFT, draft_ctx, json_mode=True, max_tokens=4096)
-        a.tool_call("draft", "llm:drafter", f"{len(sources)} sources, {len(sandbox_results)} sandbox runs",
-                    f"{call.prompt_hash}", tier=call.tier, model_id=call.model_id,
-                    latency_ms=call.latency_ms, mock=call.mock)
-        sections = json.loads(call.response)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            search_futures = [
+                pool.submit(self.tavily.search, q, max_results=3)
+                for q in search_questions
+            ]
+            sandbox_futures = [
+                (t, pool.submit(
+                    self.sandbox.execute,
+                    SandboxJob(id=t["id"], code=t["code"], description=t.get("description", "")),
+                ))
+                for t in analysis_tasks
+            ]
 
-        # 5. VERIFY (Nemotron 3 Super, reasoning on — claim-by-claim)
-        policy.check("verify", "llm:verifier")
-        policy.check("verify", "tavily:extract")
-        texts = self.tavily.extract([s.url for s in sources[:5]])
+            for fut in search_futures:
+                for s in fut.result():
+                    if s.url not in seen:
+                        seen.add(s.url)
+                        sources.append(s)
+            a.tool_call("search", "tavily:search", f"{len(questions)} questions",
+                        f"{len(sources)} unique sources", backend="tavily")
+
+            # Prefetch full source text for VERIFY while ANALYZE/DRAFT complete;
+            # extract depends only on search sources, not on draft sections.
+            policy.check("verify", "tavily:extract")
+            extract_urls = [s.url for s in sources[:5]]
+            if extract_urls:
+                extract_future = pool.submit(self.tavily.extract, extract_urls)
+
+            try:
+                for t, fut in sandbox_futures:
+                    res = fut.result()
+                    sandbox_results[t["id"]] = res.stdout or res.stderr
+                    a.tool_call("analyze", "sandbox:execute", f"job {t['id']}: {t['title']}",
+                                f"exit={res.exit_code} {res.duration_ms}ms",
+                                backend=res.backend, latency_ms=res.duration_ms, mock=self.settings.mock)
+
+                # 4. DRAFT (Nemotron 3 Nano, reasoning low — high volume, cheap)
+                policy.check("draft", "llm:drafter")
+                draft_ctx = (f"Query: {query}\nSources:\n"
+                             + "\n".join(f"[{i+1}] {s.title} ({s.url}): {s.snippet}" for i, s in enumerate(sources))
+                             + "\nSandbox results:\n"
+                             + "\n".join(f"[{jid}]\n{out}" for jid, out in sandbox_results.items()))
+                call = self.llm.chat("draft", SYSTEM_DRAFT, draft_ctx, json_mode=True, max_tokens=4096)
+                a.tool_call("draft", "llm:drafter", f"{len(sources)} sources, {len(sandbox_results)} sandbox runs",
+                            f"{call.prompt_hash}", tier=call.tier, model_id=call.model_id,
+                            latency_ms=call.latency_ms, mock=call.mock)
+                sections = json.loads(call.response)
+
+                # 5. VERIFY (Nemotron 3 Super, reasoning on — claim-by-claim)
+                policy.check("verify", "llm:verifier")
+                texts = extract_future.result() if extract_future is not None else self.tavily.extract([])
+            finally:
+                if extract_future is not None and not extract_future.done():
+                    extract_future.cancel()
+
         verify_ctx = (f"Claims/sections: {json.dumps(sections)}\nSource texts:\n"
                       + "\n".join(f"[{u}]\n{t[:2000]}" for u, t in texts.items()))
         call = self.llm.chat("verify", SYSTEM_VERIFY, verify_ctx, json_mode=True, max_tokens=4096)
